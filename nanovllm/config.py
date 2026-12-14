@@ -16,10 +16,18 @@ class Config:
     eos: int = -1
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
+    # Hybrid Mamba models: one state slot per in-flight sequence (set by the model runner).
+    num_mamba_slots: int = 0
+    mamba_ssm_dtype: str = "float32"
+    # ReplaySSM: write the full SSM state once every `replayssm_buffer_len` decode steps.
+    use_replayssm: bool = False
+    replayssm_buffer_len: int = 16
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
+        assert self.mamba_ssm_dtype in ("float32", "bfloat16", "float16")
+        assert self.replayssm_buffer_len >= 1
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)

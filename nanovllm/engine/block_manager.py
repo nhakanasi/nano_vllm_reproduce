@@ -25,12 +25,16 @@ class Block:
 
 class BlockManager:
 
-    def __init__(self, num_blocks: int, block_size: int):
+    def __init__(self, num_blocks: int, block_size: int, num_state_slots: int = 0):
         self.block_size = block_size
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = dict()
         self.free_block_ids: deque[int] = deque(range(num_blocks))
         self.used_block_ids: set[int] = set()
+        # Hybrid Mamba models: each sequence also holds a recurrent-state slot. Cached KV
+        # blocks cannot restore a Mamba state, so prefix caching is off for them.
+        self.has_state_slots = num_state_slots > 0
+        self.free_state_slots: deque[int] = deque(range(num_state_slots))
 
     @classmethod
     def compute_hash(cls, token_ids: list[int], prefix: int = -1):
@@ -59,6 +63,10 @@ class BlockManager:
         h = -1
         num_cached_blocks = 0
         num_new_blocks = seq.num_blocks
+        if self.has_state_slots:
+            if not self.free_state_slots or len(self.free_block_ids) < num_new_blocks:
+                return -1
+            return 0
         for i in range(seq.num_blocks - 1):
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)
@@ -90,6 +98,8 @@ class BlockManager:
         for i in range(num_cached_blocks, seq.num_blocks):
             seq.block_table.append(self._allocate_block())
         seq.num_cached_tokens = num_cached_blocks * self.block_size
+        if self.has_state_slots:
+            seq.mamba_slot = self.free_state_slots.popleft()
 
     def deallocate(self, seq: Sequence):
         for block_id in reversed(seq.block_table):
@@ -99,6 +109,9 @@ class BlockManager:
                 self._deallocate_block(block_id)
         seq.num_cached_tokens = 0
         seq.block_table.clear()
+        if seq.mamba_slot >= 0:
+            self.free_state_slots.append(seq.mamba_slot)
+            seq.mamba_slot = -1
 
     def can_append(self, seq: Sequence) -> bool:
         return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)

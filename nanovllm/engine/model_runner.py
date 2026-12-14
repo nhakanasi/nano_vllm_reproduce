@@ -7,9 +7,18 @@ from multiprocessing.shared_memory import SharedMemory
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
+from nanovllm.models.nemotron_h import NemotronHForCausalLM
+from nanovllm.layers.attention import Attention
+from nanovllm.layers.mamba.mixer import Mamba2Mixer
+from nanovllm.layers.mamba.replayssm import ReplaySSMBuffers
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
+
+MODELS = {
+    "qwen3": Qwen3ForCausalLM,
+    "nemotron_h": NemotronHForCausalLM,
+}
 
 
 class ModelRunner:
@@ -28,8 +37,10 @@ class ModelRunner:
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
-        self.model = Qwen3ForCausalLM(hf_config)
+        self.model = MODELS[hf_config.model_type](hf_config)
         load_model(self.model, config.model)
+        self.mixers = [m for m in self.model.modules() if isinstance(m, Mamba2Mixer)]
+        self.replay = None
         self.sampler = Sampler()
         self.warmup_model()
         self.allocate_kv_cache()
@@ -107,18 +118,62 @@ class ModelRunner:
         used = total - free
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-        num_kv_heads = hf_config.num_key_value_heads // self.world_size
-        head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        # Keep the warmup's activation headroom (peak - current) free.
+        budget = int(total * config.gpu_memory_utilization - used - peak + current)
+        if self.mixers:
+            budget -= self.allocate_mamba_cache(budget)
+        attn_layers = [m for m in self.model.modules() if isinstance(m, Attention)]
+        num_kv_heads, head_dim = attn_layers[0].num_kv_heads, attn_layers[0].head_dim
+        block_bytes = 2 * len(attn_layers) * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
+        config.num_kvcache_blocks = budget // block_bytes
         assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
-        layer_id = 0
-        for module in self.model.modules():
-            if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
-                module.k_cache = self.kv_cache[0, layer_id]
-                module.v_cache = self.kv_cache[1, layer_id]
-                layer_id += 1
+        self.kv_cache = torch.empty(2, len(attn_layers), config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        for layer_id, module in enumerate(attn_layers):
+            module.k_cache = self.kv_cache[0, layer_id]
+            module.v_cache = self.kv_cache[1, layer_id]
+
+    def allocate_mamba_cache(self, budget: int) -> int:
+        """One recurrent-state slot per in-flight sequence (max_num_seqs), plus a dummy
+        slot that padded CUDA-graph rows read and write. Returns the bytes allocated."""
+        config = self.config
+        dtype = config.hf_config.dtype
+        ssm_dtype = getattr(torch, config.mamba_ssm_dtype)
+        m = self.mixers[0]
+        n_layers, H, P, N, G = len(self.mixers), m.num_heads, m.head_dim, m.ssm_state_size, m.n_groups
+        num_slots = config.max_num_seqs
+        rows = num_slots + 1
+        L = config.replayssm_buffer_len
+        per_slot = n_layers * (m.conv_dim * (m.conv_kernel - 1) * dtype.itemsize + H * P * N * ssm_dtype.itemsize)
+        if config.use_replayssm:
+            per_slot += n_layers * L * ((H * P + G * N) * dtype.itemsize + H * 4)
+        need = rows * per_slot
+        assert need < budget, (
+            f"Mamba state for {num_slots} slots needs {need / 2**30:.2f} GiB, but only "
+            f"{budget / 2**30:.2f} GiB is free: lower max_num_seqs"
+        )
+        config.num_mamba_slots = num_slots
+        self.dummy_slot = num_slots
+        self.conv_state = torch.zeros(n_layers, rows, m.conv_dim, m.conv_kernel - 1)
+        self.ssm_state = torch.zeros(n_layers, rows, H, P, N, dtype=ssm_dtype)
+        if config.use_replayssm:
+            self.x_cache = torch.zeros(n_layers, rows, H, L, P)
+            self.B_cache = torch.zeros(n_layers, rows, G, L, N)
+            self.dt_cache = torch.zeros(n_layers, rows, H, L, dtype=torch.float32)
+            self.replay = ReplaySSMBuffers(
+                buffer_len=L,
+                ring_pos=torch.zeros(rows, dtype=torch.int32),
+                write_pos=torch.zeros(rows, dtype=torch.int32),
+                is_flush=torch.zeros(rows, dtype=torch.int8),
+                bc_pre=torch.zeros(rows, G, L, dtype=torch.float32),
+            )
+        for i, mixer in enumerate(self.mixers):
+            mixer.conv_state = self.conv_state[i]
+            mixer.ssm_state = self.ssm_state[i]
+            if config.use_replayssm:
+                mixer.x_cache, mixer.B_cache, mixer.dt_cache = self.x_cache[i], self.B_cache[i], self.dt_cache[i]
+                mixer.replay = self.replay
+                mixer.plans_replay = i == 0
+        return need
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
@@ -166,7 +221,19 @@ class ModelRunner:
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+        mamba_slots = has_initial_state = None
+        if self.mixers:
+            # Prefix caching is off for hybrid models, so cached tokens can only come
+            # from an earlier chunk of this prefill, whose state the slot holds.
+            mamba_slots = [seq.mamba_slot for seq in seqs]
+            has_initial_state = [seq.num_cached_tokens > 0 for seq in seqs]
+            if self.replay is not None:
+                # Prefill writes exact states, so these slots' rings start empty.
+                slots = [s for s in mamba_slots if s >= 0]
+                if slots:
+                    self.replay.reset_slots(torch.tensor(slots, dtype=torch.int64, device="cuda"))
+        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables,
+                    mamba_slots=mamba_slots, has_initial_state=has_initial_state)
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):
@@ -184,7 +251,10 @@ class ModelRunner:
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
-        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
+        state_indices = None
+        if self.mixers:
+            state_indices = torch.tensor([seq.mamba_slot for seq in seqs], dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables, state_indices=state_indices)
         return input_ids, positions
 
     def prepare_sample(self, seqs: list[Sequence]):
@@ -208,6 +278,9 @@ class ModelRunner:
             graph_vars["context_lens"].zero_()
             graph_vars["context_lens"][:bs] = context.context_lens
             graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
+            if self.mixers:
+                graph_vars["state_indices"].fill_(self.dummy_slot)
+                graph_vars["state_indices"][:bs] = context.state_indices
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
@@ -231,13 +304,16 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
+        # Padded rows point at the dummy Mamba slot, never at a live sequence's state.
+        state_indices = torch.full((max_bs,), self.dummy_slot, dtype=torch.int64) if self.mixers else None
         self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
         self.graphs = {}
         self.graph_pool = None
 
         for bs in reversed(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
-            set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
+            set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs],
+                        state_indices=state_indices[:bs] if self.mixers else None)
             outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
             with torch.cuda.graph(graph, self.graph_pool):
                 outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture
@@ -253,5 +329,6 @@ class ModelRunner:
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
+            state_indices=state_indices,
             outputs=outputs,
         )
