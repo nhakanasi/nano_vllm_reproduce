@@ -66,14 +66,25 @@ def label(args):
     return f"EP={args.ep} {args.ep_comm}{extra}"
 
 
+def load_hf(path, dtype_name):
+    """HF model on the GPU; transformers < 4.56 spells the dtype argument torch_dtype."""
+    import torch
+    import transformers
+    from transformers import AutoModelForCausalLM
+    dtype = getattr(torch, dtype_name or "bfloat16")
+    major, minor = (int(v) for v in transformers.__version__.split(".")[:2])
+    kw = {"dtype": dtype} if (major, minor) >= (4, 56) else {"torch_dtype": dtype}
+    return AutoModelForCausalLM.from_pretrained(path, **kw).cuda().eval()
+
+
 # ---- accuracy ----------------------------------------------------------------------------
 
 def hf_ref(args):
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
     path = os.path.expanduser(args.model)
     tok = AutoTokenizer.from_pretrained(path)
-    model = AutoModelForCausalLM.from_pretrained(path, dtype=getattr(torch, args.dtype or "bfloat16")).cuda().eval()
+    model = load_hf(path, args.dtype)
     outs = []
     for p in chat_prompts(tok):
         ids = tok(p, return_tensors="pt").input_ids.cuda()
@@ -113,10 +124,10 @@ def margin(args):
     for the candidate's pick. A gap near 0 is a near-tie that rounding can flip; a large
     gap means the candidate computed something different (a bug)."""
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
     path = os.path.expanduser(args.model)
     tok = AutoTokenizer.from_pretrained(path)
-    model = AutoModelForCausalLM.from_pretrained(path, dtype=getattr(torch, args.dtype or "bfloat16")).cuda().eval()
+    model = load_hf(path, args.dtype)
     ref = json.load(open(args.ref))["tokens"]
     cand = json.load(open(args.cand))["tokens"]
     gaps = []

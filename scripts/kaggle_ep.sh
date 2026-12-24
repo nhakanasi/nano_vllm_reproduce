@@ -3,7 +3,7 @@
 # Run from the repo root in a Kaggle notebook cell:  !bash scripts/kaggle_ep.sh 2>&1 | tee ep_results.txt
 # Results: ep_results.txt (log) and ep_bench.csv (one row per end-to-end run).
 set -u
-MODEL=${MODEL:-/kaggle/working/granite-3.1-3b-a800m-instruct}
+MODEL=${MODEL:-/tmp/granite-3.1-3b-a800m-instruct}   # not /kaggle/working: kept out of the saved output
 COMMON="--model $MODEL --dtype float16"   # T4 has no bf16
 
 echo "=== 0. Hardware: can the two T4s reach each other directly? ==="
@@ -18,7 +18,7 @@ EOF
 df -h /dev/shm   # ThunderEP stages through POSIX shared memory (~0.5 GB at the defaults below)
 
 echo "=== 1. Setup ==="
-pip install -q "transformers>=4.47" safetensors huggingface_hub 2>&1 | tail -1
+pip install -q "transformers>=4.47" safetensors huggingface_hub xxhash pytest 2>&1 | tail -1
 [ -d "$MODEL" ] || python -c "
 from huggingface_hub import snapshot_download
 snapshot_download('ibm-granite/granite-3.1-3b-a800m-instruct', local_dir='$MODEL',
