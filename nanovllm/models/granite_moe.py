@@ -18,6 +18,7 @@ from nanovllm.layers.fused_moe import FusedMoE
 from nanovllm.layers.layernorm import RMSNorm
 from nanovllm.layers.linear import QKVParallelLinear, RowParallelLinear
 from nanovllm.layers.rotary_embedding import get_rope
+from nanovllm.utils.profiling import region
 
 
 class GraniteMoeAttention(nn.Module):
@@ -40,12 +41,17 @@ class GraniteMoeAttention(nn.Module):
         self.attn = Attention(self.num_heads, self.head_dim, config.attention_multiplier, self.num_kv_heads)
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
-        q, k, v = self.qkv_proj(hidden_states).split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        with region("attn.qkv_proj"):
+            q, k, v = self.qkv_proj(hidden_states).split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q = q.view(-1, self.num_heads, self.head_dim)
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         v = v.view(-1, self.num_kv_heads, self.head_dim)
-        q, k = self.rotary_emb(positions, q, k)
-        return self.o_proj(self.attn(q, k, v).flatten(1, -1))
+        with region("attn.rope"):
+            q, k = self.rotary_emb(positions, q, k)
+        with region("attn.core"):                  # KV-cache write + attention
+            o = self.attn(q, k, v)
+        with region("attn.o_proj"):
+            return self.o_proj(o.flatten(1, -1))
 
 
 class GraniteMoeBlock(nn.Module):
@@ -73,12 +79,14 @@ class GraniteMoeDecoderLayer(nn.Module):
     def forward(self, positions, hidden_states, residual):
         # RMSNorm(x, residual) returns (norm(x + residual), x + residual), so scaling the
         # block output first gives Granite's  residual + block(x) * residual_multiplier.
-        if residual is None:
-            hidden_states, residual = self.input_layernorm(hidden_states), hidden_states
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states * self.residual_multiplier, residual)
+        with region("norm"):
+            if residual is None:
+                hidden_states, residual = self.input_layernorm(hidden_states), hidden_states
+            else:
+                hidden_states, residual = self.input_layernorm(hidden_states * self.residual_multiplier, residual)
         hidden_states = self.self_attn(positions, hidden_states)
-        hidden_states, residual = self.post_attention_layernorm(hidden_states * self.residual_multiplier, residual)
+        with region("norm"):
+            hidden_states, residual = self.post_attention_layernorm(hidden_states * self.residual_multiplier, residual)
         hidden_states = self.block_sparse_moe(hidden_states)
         return hidden_states, residual
 
@@ -94,11 +102,13 @@ class GraniteMoeModel(nn.Module):
         self.residual_multiplier = config.residual_multiplier
 
     def forward(self, input_ids, positions):
-        hidden_states = self.embed_tokens(input_ids) * self.embedding_multiplier
+        with region("embed"):
+            hidden_states = self.embed_tokens(input_ids) * self.embedding_multiplier
         residual = None
         for layer in self.layers:
             hidden_states, residual = layer(positions, hidden_states, residual)
-        hidden_states, _ = self.norm(hidden_states * self.residual_multiplier, residual)
+        with region("norm"):
+            hidden_states, _ = self.norm(hidden_states * self.residual_multiplier, residual)
         return hidden_states
 
 

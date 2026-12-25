@@ -127,11 +127,18 @@ def prefill_attention_sdpa(q, k, v, k_cache, v_cache, context, scale):
         if len_q != len_k:  # causal, aligned to the end of the keys
             rows = torch.arange(len_q, device=q.device)[:, None] + (len_k - len_q)
             mask = torch.arange(len_k, device=q.device)[None, :] <= rows
+        # On GPUs without FlashAttention (T4) SDPA's only fast kernel is the fp16
+        # memory-efficient one, and it refuses enable_gqa=True and 3-D inputs; either
+        # sends SDPA to its math path, which runs in fp32 (profiled at ~1 TFLOP/s).
+        # So expand the KV heads here and pass (1, heads, len, head_dim).
+        group = qs.shape[1] // ks.shape[1]
+        if group > 1:
+            ks, vs = ks.repeat_interleave(group, dim=1), vs.repeat_interleave(group, dim=1)
         o = F.scaled_dot_product_attention(
-            qs.transpose(0, 1), ks.transpose(0, 1), vs.transpose(0, 1),
-            attn_mask=mask, is_causal=mask is None, scale=scale, enable_gqa=True,
+            qs.transpose(0, 1)[None], ks.transpose(0, 1)[None], vs.transpose(0, 1)[None],
+            attn_mask=mask, is_causal=mask is None, scale=scale,
         )
-        outs.append(o.transpose(0, 1))
+        outs.append(o[0].transpose(0, 1))
     return torch.cat(outs)
 
 

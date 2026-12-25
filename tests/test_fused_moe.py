@@ -39,23 +39,26 @@ def inputs(T, E, top_k, H, I, dtype, seed=0):
     return x, w13, w2, torch.softmax(top, -1).to(dtype), ids
 
 
+@pytest.mark.parametrize("path", ["triton", "cublas"])
 @pytest.mark.parametrize("T", [1, 5, 64, 777])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_fused_experts(T, dtype):
+def test_fused_experts(T, dtype, path):
     if dtype == torch.bfloat16 and torch.cuda.get_device_capability() < (8, 0):
         pytest.skip("no bf16 on this GPU")
     x, w13, w2, w, ids = inputs(T, 40, 8, 256, 128, dtype)
-    got = fused_experts(x, w13, w2, w, ids, 0, silu_and_mul).float()
+    got = fused_experts(x, w13, w2, w, ids, 0, silu_and_mul, path=path).float()
     want = reference(x, w13, w2, w, ids, 0)
     assert (got - want).abs().max().item() < 3e-2 * want.abs().max().item() + 1e-2
 
 
+@pytest.mark.parametrize("path", ["triton", "cublas"])
 @pytest.mark.parametrize("ep", [2, 4])
-def test_expert_parallel_split_sums(ep):
+def test_expert_parallel_split_sums(ep, path):
     x, w13, w2, w, ids = inputs(96, 40, 8, 256, 128, torch.float16, seed=1)
-    full = fused_experts(x, w13, w2, w, ids, 0, silu_and_mul).float()
+    full = fused_experts(x, w13, w2, w, ids, 0, silu_and_mul, path=path).float()
     n = 40 // ep
-    parts = sum(fused_experts(x, w13[r * n:(r + 1) * n], w2[r * n:(r + 1) * n], w, ids, r * n, silu_and_mul).float()
+    parts = sum(fused_experts(x, w13[r * n:(r + 1) * n], w2[r * n:(r + 1) * n], w, ids, r * n, silu_and_mul,
+                              path=path).float()
                 for r in range(ep))
     assert (parts - full).abs().max().item() < 1e-2 * full.abs().max().item() + 1e-2
 

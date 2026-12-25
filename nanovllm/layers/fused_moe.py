@@ -25,6 +25,7 @@ import triton.language as tl
 
 from nanovllm.distributed import get_ep_comm, get_ep_rank, get_ep_size
 from nanovllm.layers.activation import SiluAndMul
+from nanovllm.utils.profiling import region
 
 
 # --------------------------------------------------------------------------------------
@@ -129,23 +130,80 @@ def moe_gemm(a, w, out, topk_weights, sorted_ids, block_expert, top_k, a_per_pai
     )
 
 
-def fused_experts(x, w13, w2, topk_weights, topk_ids, expert_start, act):
-    """Sum over k of weight_k * expert_k(x) for every token, over the local experts only."""
+# Below this many (token, expert) pairs the Triton kernel is used even outside CUDA graphs:
+# per-expert cuBLAS calls only pay off once each expert gets a few hundred rows.
+CUBLAS_MIN_PAIRS = 4096
+
+
+def fused_experts(x, w13, w2, topk_weights, topk_ids, expert_start, act, path: str = "auto"):
+    """Sum over k of weight_k * expert_k(x) for every token, over the local experts only.
+
+    Two implementations with the same result:
+      triton  one grouped GEMM launch per weight, static shapes: the only choice inside a
+              CUDA graph (decode). On T4 it reaches ~1 TFLOP/s in prefill.
+      cublas  one torch.mm per local expert on its sorted rows. Needs the per-expert row
+              counts on the host (one sync per layer), so it is eager-only, but it runs on
+              cuBLAS tensor-core GEMMs (~40 TFLOP/s on T4 for dense layers).
+    "auto" picks cublas for large eager batches (prefill) and triton otherwise.
+    """
+    if path == "auto":
+        big = topk_ids.numel() >= CUBLAS_MIN_PAIRS
+        path = "cublas" if big and not torch.cuda.is_current_stream_capturing() else "triton"
+    if path == "cublas":
+        return _experts_cublas(x, w13, w2, topk_weights, topk_ids, expert_start, act)
+    return _experts_triton(x, w13, w2, topk_weights, topk_ids, expert_start, act)
+
+
+def _experts_cublas(x, w13, w2, topk_weights, topk_ids, expert_start, act):
+    T, H = x.shape
+    top_k = topk_ids.shape[1]
+    num_local = w13.shape[0]
+    with region("moe.align"):
+        local = topk_ids.flatten() - expert_start
+        pairs = ((local >= 0) & (local < num_local)).nonzero().squeeze(1)  # pairs this rank owns
+        order = torch.argsort(local[pairs], stable=True)
+        pairs = pairs[order]                                               # grouped by expert
+        counts = torch.bincount(local[pairs], minlength=num_local).tolist()   # host sync
+        rows = x[pairs // top_k]                                           # (P_local, H)
+    out = torch.empty_like(rows)
+    start = 0
+    with region("moe.expert_gemms"):
+        for e, n in enumerate(counts):
+            if n:
+                seg = rows[start:start + n]
+                out[start:start + n] = act(seg @ w13[e].T) @ w2[e].T
+                start += n
+    with region("moe.sum_topk"):
+        # Same rounding as the Triton path: weight in fp32, store fp16 per pair, then an
+        # fp32 sum over k. A scatter to unique rows plus sum is deterministic, unlike
+        # index_add_ (fp32 atomics; profiled at 430 ms per 8192-token step on T4).
+        down = torch.zeros(T * top_k, H, dtype=x.dtype, device=x.device)
+        down[pairs] = (out.float() * topk_weights.flatten()[pairs].float()[:, None]).to(x.dtype)
+        return down.view(T, top_k, H).sum(dim=1, dtype=torch.float32).to(x.dtype)
+
+
+def _experts_triton(x, w13, w2, topk_weights, topk_ids, expert_start, act):
     T, H = x.shape
     top_k = topk_ids.shape[1]
     num_local = w13.shape[0]
     P = T * top_k
     # Few rows per expert in decode: a 16-row tile wastes less on padding.
     block_m = 16 if P <= 4 * num_local * 16 else 64
-    sorted_ids, block_expert = moe_align(topk_ids, expert_start, num_local, block_m)
+    with region("moe.align"):
+        sorted_ids, block_expert = moe_align(topk_ids, expert_start, num_local, block_m)
 
-    gate_up = torch.empty(P, w13.shape[1], dtype=x.dtype, device=x.device)
-    moe_gemm(x, w13, gate_up, topk_weights, sorted_ids, block_expert, top_k, False, False, block_m)
-    inter = act(gate_up)                                           # silu(gate) * up, (P, I)
-    # Rows of pairs owned by other ranks are never written: start from zero.
-    down = torch.zeros(P, H, dtype=x.dtype, device=x.device)
-    moe_gemm(inter, w2, down, topk_weights, sorted_ids, block_expert, top_k, True, True, block_m)
-    return down.view(T, top_k, H).sum(dim=1, dtype=torch.float32).to(x.dtype)
+    with region("moe.w13"):
+        gate_up = torch.empty(P, w13.shape[1], dtype=x.dtype, device=x.device)
+        moe_gemm(x, w13, gate_up, topk_weights, sorted_ids, block_expert, top_k, False, False, block_m)
+    with region("moe.act"):
+        inter = act(gate_up)                                       # silu(gate) * up, (P, I)
+    with region("moe.zero_out"):
+        # Rows of pairs owned by other ranks are never written: start from zero.
+        down = torch.zeros(P, H, dtype=x.dtype, device=x.device)
+    with region("moe.w2"):
+        moe_gemm(inter, w2, down, topk_weights, sorted_ids, block_expert, top_k, True, True, block_m)
+    with region("moe.sum_topk"):
+        return down.view(T, top_k, H).sum(dim=1, dtype=torch.float32).to(x.dtype)
 
 
 # --------------------------------------------------------------------------------------
@@ -182,9 +240,12 @@ class FusedMoE(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         comm = get_ep_comm()
         if comm is not None:
-            x = comm.dispatch(x)                                   # (T, H) -> (N*T, H)
-        topk_weights, topk_ids = self.route(x)
+            with region("comm.dispatch"):
+                x = comm.dispatch(x)                               # (T, H) -> (N*T, H)
+        with region("moe.router"):
+            topk_weights, topk_ids = self.route(x)
         y = fused_experts(x, self.w13, self.w2, topk_weights, topk_ids, self.expert_start, self.act)
         if comm is not None:
-            y = comm.combine(y)                                    # (N*T, H) -> (T, H)
+            with region("comm.combine"):
+                y = comm.combine(y)                                # (N*T, H) -> (T, H)
         return y

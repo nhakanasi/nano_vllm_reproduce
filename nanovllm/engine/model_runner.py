@@ -13,6 +13,8 @@ from nanovllm.models.granite_moe import GraniteMoeForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
+from nanovllm.utils import profiling
+from nanovllm.utils.profiling import region
 
 MODELS = {
     "qwen3": Qwen3ForCausalLM,
@@ -249,7 +251,9 @@ class ModelRunner:
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
-            return self.model.compute_logits(self.model(input_ids, positions))
+            hidden_states = self.model(input_ids, positions)
+            with region("lm_head"):
+                return self.model.compute_logits(hidden_states)
         else:
             bs = input_ids.size(0)
             context = get_context()
@@ -262,16 +266,20 @@ class ModelRunner:
             graph_vars["context_lens"].zero_()
             graph_vars["context_lens"][:bs] = context.context_lens
             graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
-            graph.replay()
-            return self.model.compute_logits(graph_vars["outputs"][:bs])
+            with region("graph.replay"):
+                graph.replay()
+            with region("lm_head"):
+                return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         if self.ep_size > 1:
             return self.run_ep(seqs, is_prefill)
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+        with region("host.prepare"):
+            input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+            temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        with region("sample"):
+            token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
         reset_context()
         return token_ids
 
@@ -287,20 +295,62 @@ class ModelRunner:
             n = seq.num_scheduled_tokens if is_prefill else 1
             for r in ([seq.ep_rank] if seq.ep_rank >= 0 else range(self.ep_size)):
                 load[r] += n
-        if is_prefill:
-            input_ids, positions = self.prepare_prefill(mine, max(load))
-        else:
-            input_ids, positions = self.prepare_decode(mine, max(load))
+        with region("host.prepare"):
+            if is_prefill:
+                input_ids, positions = self.prepare_prefill(mine, max(load))
+            else:
+                input_ids, positions = self.prepare_decode(mine, max(load))
         logits = self.run_model(input_ids, positions, is_prefill)
-        token_ids = self.sampler(logits[:len(mine)], self.prepare_sample(mine)).tolist() if mine else []
+        with region("sample"):
+            token_ids = self.sampler(logits[:len(mine)], self.prepare_sample(mine)).tolist() if mine else []
         reset_context()
         # Host round trip over gloo; the same cost for every ep_comm backend.
-        gathered = [None] * self.ep_size if self.rank == 0 else None
-        dist.gather_object(token_ids, gathered, dst=0, group=self.cpu_group)
+        with region("host.gather_tokens"):
+            gathered = [None] * self.ep_size if self.rank == 0 else None
+            dist.gather_object(token_ids, gathered, dst=0, group=self.cpu_group)
         if self.rank != 0:
             return None
         streams = [iter(tokens) for tokens in gathered]
         return [next(streams[max(seq.ep_rank, 0)]) for seq in seqs]
+
+    # ---- profiling (bench_ep.py profile); called through call() so every rank runs them ----
+
+    def set_eager(self, eager: bool):
+        """Decode without CUDA graphs, so per-region timing can see inside the model."""
+        self.enforce_eager = eager or self.config.enforce_eager
+
+    def prof_begin(self, kind: str):
+        """kind 'regions': CUDA-event time per named region; 'kernels': torch.profiler."""
+        torch.cuda.synchronize()
+        self._prof = None
+        if kind == "regions":
+            profiling.start_regions()
+        else:
+            self._prof = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA])
+            self._prof.start()
+
+    def prof_end(self, top: int = 15):
+        """Stops the recording; rank 0 returns every rank's result, other ranks None."""
+        torch.cuda.synchronize()
+        if self._prof is None:
+            result = profiling.stop_regions()
+        else:
+            self._prof.stop()
+            rows = []
+            for e in self._prof.key_averages():
+                t = getattr(e, "self_device_time_total", None)
+                if t is None:
+                    t = getattr(e, "self_cuda_time_total", 0)
+                if t > 0:
+                    rows.append((e.key, e.count, t / 1e3))
+            rows.sort(key=lambda r: -r[2])
+            result = {"kernels": rows[:top], "kernel_total_ms": sum(r[2] for r in rows)}
+            self._prof = None
+        if self.world_size == 1:
+            return [result]
+        gathered = [None] * self.world_size if self.rank == 0 else None
+        dist.gather_object(result, gathered, dst=0, group=self.cpu_group)
+        return gathered
 
     @torch.inference_mode()
     def capture_cudagraph(self):

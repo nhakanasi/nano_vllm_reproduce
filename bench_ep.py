@@ -11,6 +11,8 @@
   python bench_ep.py bench --ep 2 --ep-comm nccl --num-seqs 24 --input-len 1024 --output-len 256
   # 4. Collectives alone (paper Sec. 5.2): All-Gather / Reduce-Scatter latency per size
   python bench_ep.py comm --ep 2 --ep-comm thunderep
+  # 5. Where a step's time goes: GPU ms per model region, one prefill and one decode step
+  python bench_ep.py profile --ep 2 --ep-comm thunderep --num-seqs 48 --input-len 1024 --output-len 16
 
 Common flags: --model, --dtype (float16 on T4), --eager, --num-kvcache-blocks (needed when
 several ranks share one GPU), --thunderep-reduce {gpu,cpu,auto}.
@@ -200,6 +202,100 @@ def bench(args):
                     f"{q(ttft, .9) * 1e3:.1f},{statistics.mean(tpot) * 1e3:.2f},{prefill_time:.3f},{decode_time:.3f}\n")
 
 
+# ---- step profile ------------------------------------------------------------------------
+
+# Which steps get instrumented, by (phase, index within that phase). Plain steps are only
+# wall-timed, so their times are free of instrumentation overhead. Decode steps 0-7 run
+# with CUDA graphs (as in serving); from step 8 decode runs eager, because per-region
+# events cannot be recorded inside a replayed graph. Step 8 warms up the eager path.
+PROFILE_PLAN = {("prefill", 1): "regions", ("prefill", 2): "kernels",
+                ("decode", 10): "regions", ("decode", 11): "kernels"}
+EAGER_DECODE_FROM, EAGER_DECODE_TO = 8, 11
+GROUPS = [("attention", "attn."), ("MoE experts", "moe."), ("EP comm", "comm."),
+          ("norm + embed", ("norm", "embed")), ("lm_head + sample", ("lm_head", "sample")),
+          ("host (prepare, token gather)", "host."), ("graph replay", "graph.")]
+
+
+def _print_regions(title, per_rank):
+    names = sorted({n for r in per_rank for n in r["regions"]}, key=lambda n: -per_rank[0]["regions"].get(n, [0])[0])
+    ranks = range(len(per_rank))
+    print(f"\n{title}\n  {'region':30s}" + "".join(f"{f'rank{i} ms':>11s}" for i in ranks) + f"{'share r0':>10s}")
+    total0 = per_rank[0]["total_ms"]
+    for n in names:
+        ms = [r["regions"].get(n, [0.0, 0])[0] for r in per_rank]
+        print(f"  {n:30s}" + "".join(f"{m:11.2f}" for m in ms) + f"{100 * ms[0] / total0:9.1f}%")
+    print("  " + "-" * (30 + 11 * len(per_rank) + 10))
+    for label_, prefix in GROUPS:
+        ms = [sum(v[0] for n, v in r["regions"].items() if n.startswith(prefix)) for r in per_rank]
+        if any(ms):
+            print(f"  {label_:30s}" + "".join(f"{m:11.2f}" for m in ms) + f"{100 * ms[0] / total0:9.1f}%")
+    other = [r["total_ms"] - sum(v[0] for v in r["regions"].values()) for r in per_rank]
+    print(f"  {'other (untimed, idle gaps)':30s}" + "".join(f"{m:11.2f}" for m in other) + f"{100 * other[0] / total0:9.1f}%")
+    print(f"  {'step total (GPU clock)':30s}" + "".join(f"{r['total_ms']:11.2f}" for r in per_rank))
+
+
+def _print_kernels(title, per_rank):
+    for i, r in enumerate(per_rank):
+        print(f"\n{title}, rank {i}: top kernels by GPU time (all kernels: {r['kernel_total_ms']:.2f} ms)")
+        for name, count, ms in r["kernels"]:
+            print(f"  {ms:9.2f} ms {count:6d}x  {name[:90]}")
+
+
+def profile(args):
+    """Breaks one prefill step and one decode step down by model region, on every rank."""
+    from nanovllm import SamplingParams
+    from nanovllm.engine.sequence import Sequence
+    llm = build_llm(args)
+    runner = llm.model_runner
+    seed(0)
+    prompts = [[randint(0, 20000) for _ in range(args.input_len)] for _ in range(args.num_seqs)]
+    sp = SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=args.output_len)
+    llm.generate([[1, 2, 3]], SamplingParams(max_tokens=4), use_tqdm=False)    # warm up
+    for p in prompts:
+        llm.scheduler.add(Sequence(p, sp))
+
+    count = {"prefill": 0, "decode": 0}
+    walls = {"prefill": [], "decode (CUDA graphs)": [], "decode (eager)": []}
+    report = {"label": label(args), "steps": []}
+    print(f"[{label(args)}] profile: {args.num_seqs} requests x {args.input_len} in / {args.output_len} out, "
+          f"max_num_batched_tokens {args.max_num_batched_tokens}")
+    while not llm.is_finished():
+        seqs, is_prefill = llm.scheduler.schedule()
+        phase = "prefill" if is_prefill else "decode"
+        i = count[phase]
+        count[phase] += 1
+        eager_decode = phase == "decode" and EAGER_DECODE_FROM <= i <= EAGER_DECODE_TO and not args.eager
+        if eager_decode and i == EAGER_DECODE_FROM:
+            runner.call("set_eager", True)
+        kind = PROFILE_PLAN.get((phase, i))
+        if kind:
+            runner.call("prof_begin", kind)
+        t = time.perf_counter()
+        token_ids = runner.call("run", seqs, is_prefill)
+        wall = (time.perf_counter() - t) * 1e3
+        tokens = sum(s.num_scheduled_tokens for s in seqs) if is_prefill else len(seqs)
+        if kind:
+            per_rank = runner.call("prof_end")
+            title = f"=== {phase} step {i}: {tokens} tokens over {args.ep} rank(s), {'eager' if phase == 'prefill' or eager_decode or args.eager else 'graphs'} ==="
+            (_print_regions if kind == "regions" else _print_kernels)(title, per_rank)
+            report["steps"].append({"phase": phase, "index": i, "tokens": tokens, "kind": kind, "ranks": per_rank})
+        else:
+            key = "prefill" if is_prefill else ("decode (eager)" if eager_decode or args.eager else "decode (CUDA graphs)")
+            walls[key].append((tokens, wall))
+        llm.scheduler.postprocess(seqs, token_ids, is_prefill)
+        if eager_decode and i == EAGER_DECODE_TO:
+            runner.call("set_eager", False)
+
+    print("\nWall time per uninstrumented step (host clock, rank 0):")
+    for key, rows in walls.items():
+        if rows:
+            print(f"  {key:22s} " + ", ".join(f"{ms:.1f} ms ({n} tok)" for n, ms in rows[:6]))
+    report["walls"] = walls
+    if args.prof_out:
+        with open(args.prof_out, "w") as f:
+            json.dump(report, f, indent=1)
+
+
 # ---- collective microbenchmark -----------------------------------------------------------
 
 def _comm_worker(rank, args, hidden):
@@ -263,7 +359,7 @@ def comm(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("mode", choices=["hf-ref", "check", "margin", "bench", "comm"])
+    p.add_argument("mode", choices=["hf-ref", "check", "margin", "bench", "comm", "profile"])
     p.add_argument("--model", default="~/huggingface/granite-3.1-3b-a800m-instruct")
     p.add_argument("--dtype", default=None, help="float16 on T4; default: the checkpoint's dtype")
     p.add_argument("--ep", type=int, default=1)
@@ -286,8 +382,10 @@ def main():
     p.add_argument("--cand", default="cand.json")
     p.add_argument("--comm-tokens", type=int, nargs="+", default=[1, 8, 32, 128, 512, 2048, 8192])
     p.add_argument("--iters", type=int, default=50)
+    p.add_argument("--prof-out", default=None, help="with profile: write the per-step results as JSON")
     args = p.parse_args()
-    {"hf-ref": hf_ref, "check": check, "margin": margin, "bench": bench, "comm": comm}[args.mode](args)
+    {"hf-ref": hf_ref, "check": check, "margin": margin, "bench": bench, "comm": comm,
+     "profile": profile}[args.mode](args)
 
 
 if __name__ == "__main__":
