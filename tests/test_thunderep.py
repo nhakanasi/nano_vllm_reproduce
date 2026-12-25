@@ -41,6 +41,16 @@ def check_round(comm, seed, T, world, me):
     assert err < 2e-2, f"reduce-scatter error {err}, seed {seed}"
 
 
+def check_moe(comm, seed, T, world, me):
+    """comm.moe with stand-in experts: rank r's partial output for any token z is
+    (r + 1) * z, so the combined result for this rank's tokens is sum_r (r + 1) * x."""
+    x = make(seed, me, T)
+    got = comm.moe(x, lambda z: z * (me + 1))
+    want = x.float() * sum(r + 1 for r in range(world))
+    err = (got.float() - want).abs().max().item()
+    assert err < 5e-2, f"moe (overlap={comm.overlap}) error {err}, seed {seed}"
+
+
 def worker(rank, world, port, reduce_on, errq):
     try:
         torch.cuda.set_device(rank % torch.cuda.device_count())
@@ -53,6 +63,12 @@ def worker(rank, world, port, reduce_on, errq):
         set_context(True)                                   # prefill -> DMA channel
         for i, T in enumerate([512, 7, 300, 1, 512, 64]):
             check_round(comm, i, T, world, rank)
+
+        # Overlapped MoE (gpu reduce) or its sequential fallback, interleaved with plain
+        # collectives so rounds, buffers and credits stay consistent across both.
+        for i, T in enumerate([512, 3, 257, 512]):
+            check_moe(comm, 50 + i, T, world, rank)
+            check_round(comm, 60 + i, T, world, rank)
 
         set_context(False)                                  # decode -> SM channel, eager
         for i, T in enumerate([1, 32, 5, 16, 32]):

@@ -15,7 +15,7 @@
   python bench_ep.py profile --ep 2 --ep-comm thunderep --num-seqs 48 --input-len 1024 --output-len 16
 
 Common flags: --model, --dtype (float16 on T4), --eager, --num-kvcache-blocks (needed when
-several ranks share one GPU), --thunderep-reduce {gpu,cpu,auto}.
+several ranks share one GPU), --thunderep-reduce {gpu,cpu,auto}, --thunderep-no-overlap.
 """
 
 import argparse
@@ -56,6 +56,7 @@ def build_llm(args):
         ep_comm=args.ep_comm,
         thunderep_reduce=args.thunderep_reduce,
         thunderep_chunks=args.thunderep_chunks,
+        thunderep_overlap=not args.thunderep_no_overlap,
         num_kvcache_blocks=args.num_kvcache_blocks,
         gpu_memory_utilization=args.gpu_memory_utilization,
     )
@@ -64,7 +65,10 @@ def build_llm(args):
 def label(args):
     if args.ep == 1:
         return "1 GPU (no EP)"
-    extra = f", reduce={args.thunderep_reduce}" if args.ep_comm == "thunderep" else ""
+    extra = ""
+    if args.ep_comm == "thunderep":
+        overlap = args.thunderep_reduce == "gpu" and not args.thunderep_no_overlap
+        extra = f", reduce={args.thunderep_reduce}" + (", overlap" if overlap else "")
     return f"EP={args.ep} {args.ep_comm}{extra}"
 
 
@@ -366,6 +370,8 @@ def main():
     p.add_argument("--ep-comm", default="nccl", choices=["nccl", "thunderep"])
     p.add_argument("--thunderep-reduce", default="gpu", choices=["gpu", "cpu", "auto"])
     p.add_argument("--thunderep-chunks", type=int, default=4)
+    p.add_argument("--thunderep-no-overlap", action="store_true",
+                   help="prefill: run expert compute after the whole all-gather (A/B for the overlap)")
     p.add_argument("--eager", action="store_true", help="no CUDA graphs")
     p.add_argument("--max-model-len", type=int, default=4096)
     p.add_argument("--max-num-seqs", type=int, default=64)

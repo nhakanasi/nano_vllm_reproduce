@@ -19,6 +19,7 @@ Everything here has static shapes for a given T, so decode runs inside CUDA grap
 """
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 import triton
 import triton.language as tl
@@ -165,7 +166,8 @@ def _experts_cublas(x, w13, w2, topk_weights, topk_ids, expert_start, act):
         pairs = pairs[order]                                               # grouped by expert
         counts = torch.bincount(local[pairs], minlength=num_local).tolist()   # host sync
         rows = x[pairs // top_k]                                           # (P_local, H)
-    out = torch.empty_like(rows)
+    P_local = rows.size(0)
+    out = torch.empty(P_local + 1, H, dtype=x.dtype, device=x.device)     # last row stays 0
     start = 0
     with region("moe.expert_gemms"):
         for e, n in enumerate(counts):
@@ -174,12 +176,14 @@ def _experts_cublas(x, w13, w2, topk_weights, topk_ids, expert_start, act):
                 out[start:start + n] = act(seg @ w13[e].T) @ w2[e].T
                 start += n
     with region("moe.sum_topk"):
-        # Same rounding as the Triton path: weight in fp32, store fp16 per pair, then an
-        # fp32 sum over k. A scatter to unique rows plus sum is deterministic, unlike
-        # index_add_ (fp32 atomics; profiled at 430 ms per 8192-token step on T4).
-        down = torch.zeros(T * top_k, H, dtype=x.dtype, device=x.device)
-        down[pairs] = (out.float() * topk_weights.flatten()[pairs].float()[:, None]).to(x.dtype)
-        return down.view(T, top_k, H).sum(dim=1, dtype=torch.float32).to(x.dtype)
+        # Weighted sum of each token's k outputs as one gather-reduce (fp32 accumulation),
+        # with no (T*k, H) intermediate; pairs owned by other ranks point at the zero row.
+        # Deterministic, unlike index_add_ (fp32 atomics, 430 ms per 8192-token step on T4);
+        # 3x faster than scattering into a zeroed (T*k, H) buffer and summing it.
+        out[P_local] = 0
+        pos = torch.full((T * top_k,), P_local, dtype=torch.long, device=x.device)
+        pos[pairs] = torch.arange(P_local, device=x.device)
+        return F.embedding_bag(pos.view(T, top_k), out, mode="sum", per_sample_weights=topk_weights)
 
 
 def _experts_triton(x, w13, w2, topk_weights, topk_ids, expert_start, act):
@@ -237,15 +241,15 @@ class FusedMoE(nn.Module):
         top_logits, topk_ids = logits.topk(self.top_k, dim=-1)
         return torch.softmax(top_logits, dim=-1).to(x.dtype), topk_ids
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        comm = get_ep_comm()
-        if comm is not None:
-            with region("comm.dispatch"):
-                x = comm.dispatch(x)                               # (T, H) -> (N*T, H)
+    def experts(self, x: torch.Tensor) -> torch.Tensor:
+        """Route x and sum the outputs of the experts this rank owns (0 for the others)."""
         with region("moe.router"):
             topk_weights, topk_ids = self.route(x)
-        y = fused_experts(x, self.w13, self.w2, topk_weights, topk_ids, self.expert_start, self.act)
-        if comm is not None:
-            with region("comm.combine"):
-                y = comm.combine(y)                                # (N*T, H) -> (T, H)
-        return y
+        return fused_experts(x, self.w13, self.w2, topk_weights, topk_ids, self.expert_start, self.act)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        comm = get_ep_comm()
+        if comm is None:
+            return self.experts(x)
+        # dispatch -> experts -> combine; the backend may overlap the three (ThunderEP prefill).
+        return comm.moe(x, self.experts)

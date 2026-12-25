@@ -20,8 +20,10 @@ Ideas, and where each lives in this file
        partially on the CPU in host memory (rejected in the paper for host DRAM bandwidth).
        Both exist here; "auto" measures this machine and picks one.   -> _calibrate_reduce
 
-Not implemented (yet): overlapping prefill transfers with expert compute (4.5, the paper's
-largest prefill gain), and routing-aware All-to-All (left as future work in the paper).
+  4.5  Prefill overlaps expert compute with both transfers: local tokens first, then each
+       remote chunk as it lands, uploading its output right away.    -> moe_overlapped
+
+Not implemented: routing-aware All-to-All (left as future work in the paper).
 
 Shared memory layout, one region per channel ("sm" for decode, "dma" for prefill):
   data   [2 buffers][N senders][N slots][cap elements]   All-Gather uses slot 0,
@@ -49,6 +51,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
+from nanovllm.distributed.ep_comm import sequential_moe
 from nanovllm.utils.context import get_context
 
 
@@ -386,9 +389,11 @@ class _DmaChannel:
     def _word(self, base, b, i):
         return _DevPtr(base.ptr + (b * self.world + i) * 4, torch.int32)
 
-    def _chunks(self, numel):
-        step = triton.cdiv(numel, self.C)
-        return [(s, min(s + step, numel)) for s in range(0, numel, step)]
+    def _chunks(self, rows, width):
+        """Up to C pieces of a (rows, width) tensor as flat (start, end) element ranges.
+        Edges fall on row boundaries so expert compute can start on a piece once it lands."""
+        step = triton.cdiv(rows, self.C)
+        return [(s * width, min(s + step, rows) * width) for s in range(0, rows, step)]
 
     def _begin(self):
         self.round += 1
@@ -410,7 +415,7 @@ class _DmaChannel:
             if r > 2:
                 _wait(self._word(self.acks, b, 0), r - 2, count=N, skip=me)        # credits
             flat = src_rows.reshape(-1)
-            for c, (s, e) in enumerate(self._chunks(flat.numel())):
+            for c, (s, e) in enumerate(self._chunks(*src_rows.shape)):
                 self.data_cpu[b, me, slot, s:e].copy_(flat[s:e], non_blocking=True)
                 for d in dests:
                     _publish(self._flag(b, me, d), r * self.C + c + 1)
@@ -427,7 +432,7 @@ class _DmaChannel:
                 if p == me:
                     continue
                 dst = out[p * T:(p + 1) * T].view(-1)
-                for c, (s, e) in enumerate(self._chunks(numel)):
+                for c, (s, e) in enumerate(self._chunks(T, x.size(1))):
                     _wait(self._flag(b, p, me), r * self.C + c + 1)
                     dst[s:e].copy_(self.data_cpu[b, p, 0, s:e], non_blocking=True)
             _publish(self._word(self.acks, b, me), r)
@@ -450,7 +455,7 @@ class _DmaChannel:
                 if d == me:
                     continue
                 flat = rows(d).reshape(-1)
-                for c, (s, e) in enumerate(self._chunks(numel)):
+                for c, (s, e) in enumerate(self._chunks(T, y.size(1))):
                     self.data_cpu[b, me, d, s:e].copy_(flat[s:e], non_blocking=True)
                     _publish(self._flag(b, me, d), r * self.C + c + 1)
         if self.reduce_on == "gpu":
@@ -458,7 +463,7 @@ class _DmaChannel:
             recv = torch.empty(N - 1, numel, dtype=y.dtype, device=y.device)
             with torch.cuda.stream(self.down):
                 for i, p in enumerate(q for q in range(N) if q != me):
-                    for c, (s, e) in enumerate(self._chunks(numel)):
+                    for c, (s, e) in enumerate(self._chunks(T, y.size(1))):
                         _wait(self._flag(b, p, me), r * self.C + c + 1)
                         recv[i, s:e].copy_(self.data_cpu[b, p, me, s:e], non_blocking=True)
                 _publish(self._word(self.acks, b, me), r)
@@ -466,7 +471,7 @@ class _DmaChannel:
             # Partial CPU reduction: this rank's reducer thread sums the remote blocks in
             # host memory; only the one summed block crosses PCIe back to the GPU.
             recv = torch.empty(1, numel, dtype=y.dtype, device=y.device)
-            self.jobs.put((r, b, numel, len(self._chunks(numel))))
+            self.jobs.put((r, b, numel, len(self._chunks(T, y.size(1)))))
             with torch.cuda.stream(self.down):
                 _wait(self._word(self.res_flags, b, me), r)
                 recv[0].copy_(self.res_cpu[b, me, :numel], non_blocking=True)
@@ -474,6 +479,92 @@ class _DmaChannel:
         self._end()
         out = rows(me).float().add_(recv.float().sum(0).view(T, -1))
         return out.to(y.dtype)
+
+    # ---- prefill compute overlap (paper 4.5) --------------------------------------------
+
+    def moe_overlapped(self, x: torch.Tensor, experts) -> torch.Tensor:
+        """reduce_scatter(experts(all_gather(x))) with expert compute overlapping both
+        transfers. Same two rounds, flags and buffers as calling all_gather then
+        reduce_scatter; only the order of work on the three streams changes:
+
+          compute  experts(local) | wait (p,0) experts(p,0) | wait (p,1) experts(p,1) | ... | sum
+          up       gather x (0) (1) ...   | after experts(p,c): upload output (p,c) ...
+          down     gather (p,0) (p,1) ... | scatter: peers' partials for our tokens, chunk by chunk
+
+        Local tokens are computed first, so the gather download hides behind them. Each
+        remote chunk's output is uploaded as soon as it is computed, so its upload hides
+        behind the next chunk's compute, and the peers' partials for our tokens arrive while
+        we are still computing theirs. What stays exposed: the wait for the first remote chunk
+        if local compute is shorter than its download, and the last chunk's upload+download.
+
+        Deadlock rule: a spin-wait may only be queued once the work that satisfies it is
+        queued on every rank, or will be without this rank's host making progress. The host
+        can block inside this function (a stream sync in the expert code, or a cudaMalloc
+        that synchronizes the device), and a GPU spinning on a flag that the peer's host has
+        not queued yet would then never drain. So scatter downloads of chunk c are queued
+        only after this rank queued its chunk-c uploads to every peer; the peers do the same,
+        and the rank furthest behind can always drain. Work goes chunk-major (chunk c of every
+        peer, then chunk c+1) so this holds for any N.
+
+        `experts` maps (rows, H) tokens to their (rows, H) partial output from this rank's
+        experts; it is applied to the local tokens and then to each remote chunk separately.
+        """
+        from nanovllm.utils.profiling import region
+        assert self.reduce_on == "gpu", "overlap needs the reduction on the GPU"
+        me, N = self.rank, self.world
+        T, H = x.shape
+        numel = T * H
+        assert numel <= self.cap, f"{numel} elements exceed the DMA channel capacity {self.cap}"
+        chunks = self._chunks(T, H)
+        peers = [(me + i) % N for i in range(1, N)]
+        compute = torch.cuda.current_stream()
+        remote = torch.empty(N, T, H, dtype=x.dtype, device=x.device)    # slot me unused
+        recv = torch.empty(N - 1, numel, dtype=x.dtype, device=x.device)
+
+        # Gather round: as in all_gather, plus an event when each remote chunk has landed.
+        rg, bg = self._begin()
+        self._upload(rg, bg, x, 0, peers)
+        landed = {}
+        with torch.cuda.stream(self.down):
+            for c, (s, e) in enumerate(chunks):
+                for p in peers:
+                    _wait(self._flag(bg, p, me), rg * self.C + c + 1)
+                    remote[p].view(-1)[s:e].copy_(self.data_cpu[bg, p, 0, s:e], non_blocking=True)
+                    landed[p, c] = torch.cuda.Event()
+                    landed[p, c].record()
+            _publish(self._word(self.acks, bg, me), rg)
+
+        # Scatter round: uploads follow compute; downloads follow this rank's own uploads.
+        self.round += 1
+        rs, bs = self.round, self.round % 2
+        with torch.cuda.stream(self.up):
+            if rs > 2:
+                _wait(self._word(self.acks, bs, 0), rs - 2, count=N, skip=me)    # credits
+
+        y_local = experts(x)
+        for c, (s, e) in enumerate(chunks):
+            for p in peers:
+                with region("comm.dispatch"):                 # exposed wait for the chunk
+                    compute.wait_event(landed[p, c])
+                y = experts(remote[p].view(-1)[s:e].view(-1, H))
+                done = torch.cuda.Event()
+                done.record()
+                y.record_stream(self.up)                      # freed here, still read by up
+                with torch.cuda.stream(self.up):
+                    self.up.wait_event(done)
+                    self.data_cpu[bs, me, p, s:e].copy_(y.view(-1), non_blocking=True)
+                    _publish(self._flag(bs, me, p), rs * self.C + c + 1)
+            with torch.cuda.stream(self.down):
+                for i, p in enumerate(peers):
+                    _wait(self._flag(bs, p, me), rs * self.C + c + 1)
+                    recv[i, s:e].copy_(self.data_cpu[bs, p, me, s:e], non_blocking=True)
+        with torch.cuda.stream(self.down):
+            _publish(self._word(self.acks, bs, me), rs)
+
+        with region("comm.combine"):                          # exposed tail of the transfers
+            self._end()
+            out = y_local.float().add_(recv.float().sum(0).view(T, H))
+            return out.to(x.dtype)
 
     # ---- partial CPU reduction (reduce_on == "cpu") -----------------------------------
 
@@ -516,7 +607,8 @@ class _DmaChannel:
 class ThunderEP:
 
     def __init__(self, rank: int, world: int, cpu_group, max_tokens: int, max_decode_tokens: int,
-                 hidden: int, dtype: torch.dtype, num_chunks: int = 4, reduce_on: str = "gpu"):
+                 hidden: int, dtype: torch.dtype, num_chunks: int = 4, reduce_on: str = "gpu",
+                 overlap: bool = True):
         self.rank, self.world = rank, world
         item = torch.tensor([], dtype=dtype).element_size()
         sm = _Layout(0, world, max_decode_tokens * hidden, item, with_res=False)
@@ -525,6 +617,7 @@ class ThunderEP:
         if reduce_on == "auto":
             reduce_on = self._calibrate_reduce(cpu_group, dtype, max_tokens * hidden, dma)
         self.reduce_on = reduce_on
+        self.overlap = overlap and reduce_on == "gpu"
         self.sm = _SmChannel(self.mem, sm, rank, world, dtype)
         self.dma = _DmaChannel(self.mem, dma, rank, world, dtype, num_chunks, reduce_on)
 
@@ -537,6 +630,13 @@ class ThunderEP:
 
     def combine(self, y: torch.Tensor) -> torch.Tensor:
         return self._channel().reduce_scatter(y)
+
+    def moe(self, x: torch.Tensor, experts) -> torch.Tensor:
+        """combine(experts(dispatch(x))); in prefill the expert compute overlaps the
+        transfers. Decode has too little compute to hide anything and stays sequential."""
+        if self.overlap and get_context().is_prefill:
+            return self.dma.moe_overlapped(x, experts)
+        return sequential_moe(self, x, experts)
 
     def _calibrate_reduce(self, cpu_group, dtype, cap, lay) -> str:
         """Pick the combine reduction placement for this machine (paper 4.2).

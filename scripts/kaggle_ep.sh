@@ -34,6 +34,7 @@ python bench_ep.py check $COMMON --ref ref_fp16.json --output-len 64 --ep 2 --ep
 python bench_ep.py check $COMMON --ref ref_fp16.json --output-len 64 --ep 2 --ep-comm thunderep --save cand_thunder.json
 python bench_ep.py margin $COMMON --ref ref_fp16.json --cand cand_thunder.json
 
+if [ -z "${QUICK:-}" ]; then   # QUICK=1 skips the transport checks (sections 4-5)
 echo "=== 4. NCCL transport actually used (look for 'via P2P' or 'via SHM') ==="
 NCCL_DEBUG=INFO python bench_ep.py comm $COMMON --ep 2 --ep-comm nccl --comm-tokens 8 --iters 5 2>&1 | grep -E "via |Channel 00" | head -4
 
@@ -41,10 +42,12 @@ echo "=== 5. Collectives alone (paper Sec. 5.2) ==="
 python bench_ep.py comm $COMMON --ep 2 --ep-comm nccl
 python bench_ep.py comm $COMMON --ep 2 --ep-comm thunderep
 
-echo "=== 6. End-to-end: prefill-heavy and decode-heavy, 1 GPU / NCCL / ThunderEP ==="
+fi
+
+echo "=== 6. End-to-end: prefill-heavy and decode-heavy, 1 GPU / NCCL / ThunderEP without and with prefill overlap ==="
 for shape in "24 1024 32" "64 256 256"; do
   set -- $shape
-  for cfg in "--ep 1" "--ep 2 --ep-comm nccl" "--ep 2 --ep-comm thunderep"; do
+  for cfg in "--ep 1" "--ep 2 --ep-comm nccl" "--ep 2 --ep-comm thunderep --thunderep-no-overlap" "--ep 2 --ep-comm thunderep"; do
     python bench_ep.py bench $COMMON $cfg --num-seqs $1 --input-len $2 --output-len $3 --csv ep_bench.csv
   done
 done
