@@ -47,7 +47,7 @@ fi
 echo "=== 6. End-to-end: prefill-heavy and decode-heavy, 1 GPU / NCCL / ThunderEP without and with prefill overlap ==="
 for shape in "24 1024 32" "64 256 256"; do
   set -- $shape
-  for cfg in "--ep 1" "--ep 2 --ep-comm nccl" "--ep 2 --ep-comm thunderep --thunderep-no-overlap" "--ep 2 --ep-comm thunderep"; do
+  for cfg in "--ep 1" "--ep 2 --ep-comm nccl" "--ep 2 --ep-comm thunderep" "--ep 2 --ep-comm thunderep --thunderep-overlap"; do
     python bench_ep.py bench $COMMON $cfg --num-seqs $1 --input-len $2 --output-len $3 --csv ep_bench.csv
   done
 done

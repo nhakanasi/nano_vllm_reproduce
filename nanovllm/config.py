@@ -22,7 +22,9 @@ class Config:
     # choice), in host memory by the CPU ("cpu"), or time both at start-up ("auto").
     thunderep_reduce: str = "gpu"
     thunderep_chunks: int = 4              # DMA pipeline depth per transfer (prefill path)
-    thunderep_overlap: bool = True         # prefill: overlap expert compute with transfers (needs reduce "gpu")
+    # Prefill: overlap expert compute with the transfers (needs reduce "gpu"). Off by default:
+    # on 2xT4 it hides ~75% of EP comm but chunked cuBLAS experts are host-bound (52% slower).
+    thunderep_overlap: bool = False
     enforce_eager: bool = False
     dtype: str | None = None               # e.g. "float16" on GPUs without bf16 (T4)
     hf_config: AutoConfig | None = None

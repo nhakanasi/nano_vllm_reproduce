@@ -608,7 +608,7 @@ class ThunderEP:
 
     def __init__(self, rank: int, world: int, cpu_group, max_tokens: int, max_decode_tokens: int,
                  hidden: int, dtype: torch.dtype, num_chunks: int = 4, reduce_on: str = "gpu",
-                 overlap: bool = True):
+                 overlap: bool = False):
         self.rank, self.world = rank, world
         item = torch.tensor([], dtype=dtype).element_size()
         sm = _Layout(0, world, max_decode_tokens * hidden, item, with_res=False)

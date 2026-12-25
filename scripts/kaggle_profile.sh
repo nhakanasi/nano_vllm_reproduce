@@ -20,5 +20,5 @@ snapshot_download('ibm-granite/granite-3.1-3b-a800m-instruct', local_dir='$MODEL
 
 python bench_ep.py profile $COMMON --ep 1 --prof-out profile_ep1.json
 python bench_ep.py profile $COMMON --ep 2 --ep-comm nccl --prof-out profile_nccl.json
-python bench_ep.py profile $COMMON --ep 2 --ep-comm thunderep --thunderep-no-overlap --prof-out profile_thunder_seq.json
-python bench_ep.py profile $COMMON --ep 2 --ep-comm thunderep --prof-out profile_thunder.json
+python bench_ep.py profile $COMMON --ep 2 --ep-comm thunderep --prof-out profile_thunder_seq.json
+python bench_ep.py profile $COMMON --ep 2 --ep-comm thunderep --thunderep-overlap --prof-out profile_thunder.json

@@ -58,7 +58,7 @@ def worker(rank, world, port, reduce_on, errq):
         from nanovllm.distributed.thunderep import ThunderEP
         from nanovllm.utils.context import set_context
         comm = ThunderEP(rank, world, dist.group.WORLD, max_tokens=512, max_decode_tokens=32,
-                         hidden=H, dtype=DTYPE, num_chunks=4, reduce_on=reduce_on)
+                         hidden=H, dtype=DTYPE, num_chunks=4, reduce_on=reduce_on, overlap=True)
 
         set_context(True)                                   # prefill -> DMA channel
         for i, T in enumerate([512, 7, 300, 1, 512, 64]):
